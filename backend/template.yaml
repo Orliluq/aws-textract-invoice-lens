@@ -1,0 +1,233 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Invoice Lens - Stage 1 MVP (Single-page Amazon Textract AnalyzeExpense with
+  Human-in-the-Loop review, Cognito JWT Auth, and private S3 presigned uploads).
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  AllowedOrigin:
+    Type: String
+    Default: http://localhost:3000
+    Description: Allowed CORS origin for the Next.js frontend (e.g. Amplify URL or localhost).
+  CallbackUrl:
+    Type: String
+    Default: http://localhost:3000/
+    Description: Cognito OAuth callback URL for the frontend SPA.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 512
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        DOCUMENTS_BUCKET: !Ref InvoiceDocumentsBucket
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+Resources:
+  InvoiceDocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "invoice-lens-docs-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTemporaryInvoices
+            Status: Enabled
+            ExpirationInDays: 1
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - Content-Type
+            AllowedMethods:
+              - PUT
+              - GET
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 300
+
+  InvoiceDocumentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref InvoiceDocumentsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt InvoiceDocumentsBucket.Arn
+              - !Sub "${InvoiceDocumentsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  InvoiceLensUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "invoice-lens-users-${EnvironmentName}"
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  InvoiceLensUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "invoice-lens-web-${EnvironmentName}"
+      UserPoolId: !Ref InvoiceLensUserPool
+      GenerateSecret: false
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      CallbackURLs:
+        - !Ref CallbackUrl
+      LogoutURLs:
+        - !Ref CallbackUrl
+      SupportedIdentityProviders:
+        - COGNITO
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  InvoiceLensUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub "invoice-lens-${EnvironmentName}-${AWS::AccountId}"
+      UserPoolId: !Ref InvoiceLensUserPool
+
+  InvoiceLensHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref EnvironmentName
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        MaxAge: 300
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${InvoiceLensUserPool}"
+              audience:
+                - !Ref InvoiceLensUserPoolClient
+
+  InvoiceLensApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "invoice-lens-api-${EnvironmentName}"
+      CodeUri: src/
+      Handler: handler.lambda_handler
+      Description: Handles presigned S3 upload URLs, synchronous Textract AnalyzeExpense, and session document management.
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: ListUserDocumentPrefix
+              Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt InvoiceDocumentsBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix:
+                    - "users/*"
+            - Sid: ReadWriteDeleteUserObjects
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource: !Sub "${InvoiceDocumentsBucket.Arn}/users/*"
+            - Sid: TextractSyncAnalyzeExpense
+              Effect: Allow
+              Action:
+                - textract:AnalyzeExpense
+              Resource: "*"
+      Events:
+        CreateUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceLensHttpApi
+            Path: /documents/upload-url
+            Method: POST
+        AnalyzeDocument:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceLensHttpApi
+            Path: /documents/{id}/analyze
+            Method: POST
+        GetDocument:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceLensHttpApi
+            Path: /documents/{id}
+            Method: GET
+        DeleteDocument:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceLensHttpApi
+            Path: /documents/{id}
+            Method: DELETE
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTP API endpoint URL
+    Value: !Sub "https://${InvoiceLensHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}"
+  DocumentsBucketName:
+    Description: Private S3 bucket for temporary invoice documents
+    Value: !Ref InvoiceDocumentsBucket
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref InvoiceLensUserPool
+  CognitoUserPoolClientId:
+    Description: Cognito SPA Client ID (public client, PKCE)
+    Value: !Ref InvoiceLensUserPoolClient
+  CognitoDomain:
+    Description: Cognito Hosted UI domain for OAuth2 PKCE login
+    Value: !Sub "https://${InvoiceLensUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com"
