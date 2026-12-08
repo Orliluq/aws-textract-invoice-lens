@@ -130,3 +130,31 @@ def test_missing_jwt_claims_returns_401(monkeypatch) -> None:
     )
     assert resp["statusCode"] == 401
     assert json.loads(resp["body"])["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_multi_origin_cors_matches_amplify_and_localhost(monkeypatch) -> None:
+    monkeypatch.setenv("DOCUMENTS_BUCKET", "invoice-lens-test")
+    monkeypatch.setenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:3000,https://main.d3kjc8uc9tf921.amplifyapp.com",
+    )
+    event = _auth_event(
+        "POST /documents/upload-url",
+        body={
+            "filename": "acme.png",
+            "contentType": "image/png",
+            "fileSizeBytes": 1024,
+        },
+    )
+    event["headers"] = {"Origin": "https://main.d3kjc8uc9tf921.amplifyapp.com"}
+
+    resp = lambda_handler(
+        event,
+        s3_client=FakeS3Client(),
+        textract_client=FakeTextractClient(),
+    )
+    assert resp["statusCode"] == 201
+    assert (
+        resp["headers"]["Access-Control-Allow-Origin"]
+        == "https://main.d3kjc8uc9tf921.amplifyapp.com"
+    )

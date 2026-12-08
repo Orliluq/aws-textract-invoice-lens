@@ -77,6 +77,16 @@ def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
+def _extract_origin(event: dict[str, Any]) -> str | None:
+    headers = event.get("headers") or {}
+    if not isinstance(headers, dict):
+        return None
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == "origin" and isinstance(value, str):
+            return value
+    return None
+
+
 def lambda_handler(
     event: dict[str, Any],
     context: Any = None,
@@ -84,10 +94,16 @@ def lambda_handler(
     textract_client: Any = None,
 ) -> dict[str, Any]:
     """Dispatch API Gateway HTTP API v2 routes for Invoice Lens."""
+    request_origin = _extract_origin(event)
     bucket_name = os.environ.get("DOCUMENTS_BUCKET", "")
     if not bucket_name:
         logger.error("DOCUMENTS_BUCKET environment variable is not configured.")
-        return error_response(500, "SERVER_MISCONFIGURED", "Storage bucket is not configured.")
+        return error_response(
+            500,
+            "SERVER_MISCONFIGURED",
+            "Storage bucket is not configured.",
+            request_origin=request_origin,
+        )
 
     s3 = s3_client or _get_s3_client()
     textract = textract_client or _get_textract_client()
@@ -108,7 +124,7 @@ def lambda_handler(
                 upload_req=upload_req,
             )
             logger.info("Generated upload URL for documentId=%s", result["documentId"])
-            return json_response(201, result)
+            return json_response(201, result, request_origin=request_origin)
 
         if route_key == "POST /documents/{id}/analyze":
             document_id = validate_document_id(path_params.get("id"))
@@ -123,7 +139,7 @@ def lambda_handler(
             save_extraction_result(s3, bucket_name, user_sub, document_id, extraction)
             extraction["previewUrl"] = create_preview_url(s3, bucket_name, source_meta["key"])
             logger.info("Completed AnalyzeExpense for documentId=%s", document_id)
-            return json_response(200, extraction)
+            return json_response(200, extraction, request_origin=request_origin)
 
         if route_key == "GET /documents/{id}":
             document_id = validate_document_id(path_params.get("id"))
@@ -132,7 +148,7 @@ def lambda_handler(
             cached = load_extraction_result(s3, bucket_name, user_sub, document_id)
             if cached is not None:
                 cached["previewUrl"] = preview_url
-                return json_response(200, cached)
+                return json_response(200, cached, request_origin=request_origin)
             return json_response(
                 200,
                 {
@@ -141,6 +157,7 @@ def lambda_handler(
                     "contentType": source_meta["contentType"],
                     "previewUrl": preview_url,
                 },
+                request_origin=request_origin,
             )
 
         if route_key == "DELETE /documents/{id}":
@@ -154,14 +171,30 @@ def lambda_handler(
                     "deleted": True,
                     "deletedObjects": deleted_count,
                 },
+                request_origin=request_origin,
             )
 
-        return error_response(404, "ROUTE_NOT_FOUND", "Requested route does not exist.")
+        return error_response(
+            404,
+            "ROUTE_NOT_FOUND",
+            "Requested route does not exist.",
+            request_origin=request_origin,
+        )
 
     except ValidationError as exc:
         logger.warning("Validation error route=%s code=%s", route_key, exc.code)
-        return error_response(exc.status_code, exc.code, exc.message)
+        return error_response(
+            exc.status_code,
+            exc.code,
+            exc.message,
+            request_origin=request_origin,
+        )
     except ClientError as exc:
         error_code = exc.response.get("Error", {}).get("Code", "AWS_CLIENT_ERROR")
         logger.error("AWS ClientError route=%s code=%s", route_key, error_code)
-        return error_response(502, "UPSTREAM_AWS_ERROR", "Upstream AWS service request failed.")
+        return error_response(
+            502,
+            "UPSTREAM_AWS_ERROR",
+            "Upstream AWS service request failed.",
+            request_origin=request_origin,
+        )

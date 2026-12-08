@@ -12,11 +12,19 @@ Parameters:
   AllowedOrigin:
     Type: String
     Default: http://localhost:3000
-    Description: Allowed CORS origin for the Next.js frontend (e.g. Amplify URL or localhost).
+    Description: Primary local CORS origin for Next.js development.
+  AmplifyOrigin:
+    Type: String
+    Default: https://main.d3kjc8uc9tf921.amplifyapp.com
+    Description: Production AWS Amplify origin for the Next.js frontend.
   CallbackUrl:
     Type: String
     Default: http://localhost:3000/
-    Description: Cognito OAuth callback URL for the frontend SPA.
+    Description: Cognito OAuth callback URL for local development.
+  AmplifyCallbackUrl:
+    Type: String
+    Default: https://main.d3kjc8uc9tf921.amplifyapp.com/
+    Description: Cognito OAuth callback URL for AWS Amplify Hosting.
 
 Globals:
   Function:
@@ -29,6 +37,7 @@ Globals:
       Variables:
         DOCUMENTS_BUCKET: !Ref InvoiceDocumentsBucket
         ALLOWED_ORIGIN: !Ref AllowedOrigin
+        ALLOWED_ORIGINS: !Sub "${AllowedOrigin},${AmplifyOrigin}"
 
 Resources:
   InvoiceDocumentsBucket:
@@ -58,6 +67,7 @@ Resources:
               - GET
             AllowedOrigins:
               - !Ref AllowedOrigin
+              - !Ref AmplifyOrigin
             MaxAge: 300
 
   InvoiceDocumentsBucketPolicy:
@@ -114,8 +124,10 @@ Resources:
         - profile
       CallbackURLs:
         - !Ref CallbackUrl
+        - !Ref AmplifyCallbackUrl
       LogoutURLs:
         - !Ref CallbackUrl
+        - !Ref AmplifyCallbackUrl
       SupportedIdentityProviders:
         - COGNITO
       AccessTokenValidity: 60
@@ -139,6 +151,7 @@ Resources:
       CorsConfiguration:
         AllowOrigins:
           - !Ref AllowedOrigin
+          - !Ref AmplifyOrigin
         AllowMethods:
           - GET
           - POST
