@@ -1,8 +1,23 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Invoice Lens - Stage 1 MVP (Single-page Amazon Textract AnalyzeExpense with
-  Human-in-the-Loop review, Cognito JWT Auth, and private S3 presigned uploads).
+  Invoice Lens Stage 1 MVP — synchronous single-page Amazon Textract AnalyzeExpense
+  with Cognito JWT auth, presigned private S3 uploads, and Human-in-the-Loop review.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: "aws-cloudformation@3"
+  com.aws.cloudformation.Context:
+    arch: >
+      SPA (Next.js) -> Cognito JWT -> HTTP API -> Lambda (Py3.12) -> S3 presigned
+      PUT/GET + Textract AnalyzeExpense (sync, 1-page MVP).
+    must:
+      - "S3 bucket and Textract MUST run in same region (us-east-2)"
+      - "Never pass invoice bytes through API Gateway; browser PUTs directly to private S3"
+      - "Never auto-approve payments; AI extraction assists human review only"
+    ref:
+      - "docs/architecture.md"
+      - "docs/security.md"
 
 Parameters:
   EnvironmentName:
@@ -40,8 +55,83 @@ Globals:
         ALLOWED_ORIGINS: !Sub "${AllowedOrigin},${AmplifyOrigin}"
 
 Resources:
+  InvoiceAccessLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_LOGGING_ENABLED
+      com.aws.cloudformation.Context:
+        why: "Dedicated S3 server access logs target so InvoiceDocumentsBucket satisfies audit logging without recursive self-logging."
+        must:
+          - "Keep all 4 PublicAccessBlock flags enabled and expire logs automatically"
+    Properties:
+      BucketName: !Sub "invoice-lens-logs-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAccessLogs
+            Status: Enabled
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+
+  InvoiceAccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Grants S3 log delivery service write permission scoped to source account/bucket and blocks non-TLS access."
+        must:
+          - "Keep aws:SourceAccount & aws:SourceArn conditions for confused-deputy protection"
+    Properties:
+      Bucket: !Ref InvoiceAccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ServerAccessLogs
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: "s3:PutObject"
+            Resource: !Sub "${InvoiceAccessLogsBucket.Arn}/s3-access-logs/*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:s3:::invoice-lens-docs-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt InvoiceAccessLogsBucket.Arn
+              - !Sub "${InvoiceAccessLogsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
   InvoiceDocumentsBucket:
     Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Private temporary invoice storage using user-scoped prefixes (users/<sub>/<docId>/), 24h auto-expiry, encryption, versioning, and access logs."
+        must:
+          - "Must reside in same region as Textract AnalyzeExpense"
+          - "AllowedOrigins must include both localhost and Amplify production URL for presigned browser PUT"
     Properties:
       BucketName: !Sub "invoice-lens-docs-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
@@ -53,11 +143,18 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref InvoiceAccessLogsBucket
+        LogFilePrefix: "s3-access-logs/"
       LifecycleConfiguration:
         Rules:
           - Id: ExpireTemporaryInvoices
             Status: Enabled
             ExpirationInDays: 1
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
       CorsConfiguration:
         CorsRules:
           - AllowedHeaders:
@@ -72,6 +169,11 @@ Resources:
 
   InvoiceDocumentsBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Enforces HTTPS/TLS-only access to InvoiceDocumentsBucket."
+        must:
+          - "Deny all non-SecureTransport S3 calls"
     Properties:
       Bucket: !Ref InvoiceDocumentsBucket
       PolicyDocument:
@@ -90,6 +192,13 @@ Resources:
 
   InvoiceLensUserPool:
     Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "User directory and OIDC JWT issuer authenticating reviewers before API Gateway/S3 access."
+        must:
+          - "Retain user pool on stack updates/deletes to prevent accidental identity loss"
     Properties:
       UserPoolName: !Sub "invoice-lens-users-${EnvironmentName}"
       AutoVerifiedAttributes:
@@ -106,6 +215,11 @@ Resources:
 
   InvoiceLensUserPoolClient:
     Type: AWS::Cognito::UserPoolClient
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Public SPA client (no secret) supporting SRP in-app auth and OAuth2 code+PKCE Hosted UI."
+        must:
+          - "GenerateSecret MUST remain false for browser SPA clients"
     Properties:
       ClientName: !Sub "invoice-lens-web-${EnvironmentName}"
       UserPoolId: !Ref InvoiceLensUserPool
@@ -140,12 +254,20 @@ Resources:
 
   InvoiceLensUserPoolDomain:
     Type: AWS::Cognito::UserPoolDomain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Managed Cognito Hosted UI domain fallback for OAuth2 PKCE login."
     Properties:
       Domain: !Sub "invoice-lens-${EnvironmentName}-${AWS::AccountId}"
       UserPoolId: !Ref InvoiceLensUserPool
 
   InvoiceLensHttpApi:
     Type: AWS::Serverless::HttpApi
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "HTTP API v2 chosen over REST API for ~70% lower per-request cost, lower latency, and native Cognito JWT authorizer."
+        must:
+          - "JwtConfiguration issuer and audience must match InvoiceLensUserPool and InvoiceLensUserPoolClient"
     Properties:
       StageName: !Ref EnvironmentName
       CorsConfiguration:
@@ -173,6 +295,12 @@ Resources:
 
   InvoiceLensApiFunction:
     Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Python 3.12 Event Function orchestrating presigned S3 URLs, binary/PDF checks, and synchronous Textract AnalyzeExpense."
+        must:
+          - "Least-privilege S3 permissions scoped strictly to users/* prefix"
+          - "Never log invoice fields, PII, or JWT tokens"
     Properties:
       FunctionName: !Sub "invoice-lens-api-${EnvironmentName}"
       CodeUri: src/
@@ -235,6 +363,9 @@ Outputs:
   DocumentsBucketName:
     Description: Private S3 bucket for temporary invoice documents
     Value: !Ref InvoiceDocumentsBucket
+  AccessLogsBucketName:
+    Description: Private S3 bucket for S3 server access logs
+    Value: !Ref InvoiceAccessLogsBucket
   CognitoUserPoolId:
     Description: Cognito User Pool ID
     Value: !Ref InvoiceLensUserPool
